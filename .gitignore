@@ -1,0 +1,12 @@
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Config local (contient les credentials)
+config.json

@@ -1,0 +1,30 @@
+{
+  "products": [
+    {
+      "name": "Maillot Domicile (bleu)",
+      "url": "https://store.psg.fr/fr/..."
+    },
+    {
+      "name": "Maillot Exterieur (blanc)",
+      "url": "https://store.psg.fr/fr/..."
+    }
+  ],
+  "check_interval_minutes": 3,
+  "target_sizes": [],
+  "log_file": "monitor.log",
+
+  "email": {
+    "enabled": false,
+    "smtp_server": "smtp.gmail.com",
+    "smtp_port": 587,
+    "sender": "ton_email@gmail.com",
+    "password": "TON_APP_PASSWORD_GMAIL",
+    "recipient": "destinataire@gmail.com"
+  },
+
+  "ntfy": {
+    "enabled": true,
+    "topic": "ton-topic-ntfy",
+    "server": "https://ntfy.sh"
+  }
+}

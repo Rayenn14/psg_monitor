@@ -89,9 +89,9 @@ async def _fetch_page_html(url: str) -> tuple[str, str | None]:
     """
     browser = None
     try:
-        # headless=False : le vrai Chrome est indétectable par les anti-bots (Cloudflare, etc.)
-        # headless=True renvoie une page vide sur store.psg.fr
-        browser = await uc.start(headless=False)
+        # --headless=new : nouveau mode headless Chrome (depuis v112), quasi indétectable
+        # headless=False évite que nodriver ajoute l'ancien flag --headless
+        browser = await uc.start(headless=False, browser_args=["--headless=new"])
         page = await browser.get(url)
         # Laisser le JS s'exécuter (chargement des données produit)
         await asyncio.sleep(random.uniform(4, 6))
@@ -108,17 +108,47 @@ async def _fetch_page_html(url: str) -> tuple[str, str | None]:
                 pass
 
 
+# Regex pour labels de taille vestimentaire valides
+_SIZE_RE = re.compile(r"^(XS|S|M|L|XL|XXL|2XL|3XL|4XL|5XL|\d{2,3}(cm)?)$", re.IGNORECASE)
+
+
+def _parse_available_sizes(soup: BeautifulSoup) -> tuple[list[str], list[str]]:
+    """
+    Retourne (tailles_dispo, tailles_oos).
+    Utilise data-trk-id^='size-selector-' (PSG store Aspire).
+    Classe 'available' = dispo, 'unavailable'/'is-disabled' = OOS.
+    """
+    buttons = soup.select("[data-trk-id^='size-selector-']")
+
+    if not buttons:
+        # Fallback pour d'autres layouts
+        for sel in (".size-selector button", "[data-size]", "[class*='size-selector'] button"):
+            found = soup.select(sel)
+            if found:
+                buttons = found
+                break
+
+    available, oos = [], []
+    for btn in buttons:
+        label = btn.get_text(strip=True)
+        if not label or not _SIZE_RE.match(label):
+            continue
+        classes = " ".join(btn.get("class", []))
+        is_oos = (
+            "unavailable" in classes
+            or "is-disabled" in classes
+            or btn.has_attr("disabled")
+            or btn.get("aria-disabled") == "true"
+        )
+        if is_oos:
+            oos.append(label)
+        else:
+            available.append(label)
+
+    return available, oos
+
+
 def check_stock_sync(url: str, target_sizes: list[str]) -> dict:
-    """
-    Wrapper synchrone autour de _fetch_page_html.
-    Retourne:
-        {
-            "in_stock": bool,
-            "available_sizes": list[str],
-            "error": str | None,
-            "page_text": str,
-        }
-    """
     html, error = asyncio.run(_fetch_page_html(url))
 
     if error:
@@ -127,40 +157,26 @@ def check_stock_sync(url: str, target_sizes: list[str]) -> dict:
     soup = BeautifulSoup(html, "lxml")
     text_lower = soup.get_text(" ", strip=True).lower()
 
-    # --- Signal 1 : texte "en rupture de stock" ---
-    has_oos_text = any(p in text_lower for p in OUT_OF_STOCK_PHRASES)
+    available_sizes, oos_sizes = _parse_available_sizes(soup)
+    all_size_buttons_found = bool(available_sizes or oos_sizes)
 
-    # --- Signal 2 : bouton "Ajouter au panier" actif ---
-    add_btn = (
-        soup.find("button", {"data-test-id": "add-to-cart"})
-        or soup.find("button", attrs={"class": lambda c: c and "add-to-cart" in " ".join(c)})
-        or next(
+    if all_size_buttons_found:
+        # On se fie uniquement aux classes des boutons (source la plus fiable)
+        in_stock = len(available_sizes) > 0
+    else:
+        # Fallback si le sélecteur ne trouve rien : texte + bouton "ajouter au panier"
+        has_oos_text = any(p in text_lower for p in OUT_OF_STOCK_PHRASES)
+        add_btn = next(
             (b for b in soup.find_all("button")
              if b.get_text(strip=True).lower() in ("ajouter au panier", "add to cart")),
             None,
         )
-    )
-    btn_active = False
-    if add_btn:
-        disabled = (
+        btn_active = add_btn and not (
             add_btn.has_attr("disabled")
             or add_btn.get("aria-disabled") == "true"
             or "disabled" in " ".join(add_btn.get("class", []))
         )
-        btn_active = not disabled
-
-    # --- Signal 3 : boutons de taille disponibles ---
-    available_sizes = _parse_available_sizes(soup)
-
-    # --- Décision finale (OOS text a priorité sur tout) ---
-    if has_oos_text:
-        in_stock = False
-    elif btn_active:
-        in_stock = True
-    elif available_sizes:
-        in_stock = True
-    else:
-        in_stock = False
+        in_stock = bool(btn_active) and not has_oos_text
 
     # --- Filtre tailles cibles ---
     if target_sizes and available_sizes:
@@ -174,49 +190,11 @@ def check_stock_sync(url: str, target_sizes: list[str]) -> dict:
     return {
         "in_stock": in_stock,
         "available_sizes": available_sizes,
+        "oos_sizes": oos_sizes,
         "error": None,
         "page_text": text_lower[:3000],
         "html_length": len(html),
     }
-
-
-# Regex pour labels de taille vestimentaire valides
-_SIZE_RE = re.compile(r"^(XS|S|M|L|XL|XXL|2XL|3XL|4XL|5XL|\d{2,3}(cm)?)$", re.IGNORECASE)
-
-
-def _parse_available_sizes(soup: BeautifulSoup) -> list[str]:
-    available = []
-    selectors = [
-        "[data-test-id*='size']",
-        "[data-size]",
-        ".size-selector button",
-        ".size-button",
-        "ul.swatch-list li",
-        "[class*='SizeSelector'] button",
-        "[class*='size-selector'] button",
-        "[class*='size'] button",
-    ]
-    buttons = []
-    for sel in selectors:
-        found = soup.select(sel)
-        if found:
-            buttons = found
-            break
-
-    for btn in buttons:
-        label = btn.get_text(strip=True)
-        # N'accepter que des labels de taille vestimentaire reconnus
-        if not label or not _SIZE_RE.match(label):
-            continue
-        disabled = (
-            btn.has_attr("disabled")
-            or btn.get("aria-disabled") == "true"
-            or "out-of-stock" in " ".join(btn.get("class", []))
-            or "disabled" in " ".join(btn.get("class", []))
-        )
-        if not disabled:
-            available.append(label)
-    return available
 
 
 # ---------------------------------------------------------------------------
@@ -332,9 +310,11 @@ def run_monitor(config: dict) -> None:
             sizes = result["available_sizes"]
             last_state = last_states[url]
 
+            oos = result.get("oos_sizes", [])
             status_label = "EN STOCK" if in_stock else "rupture de stock"
-            sizes_label = f"[{', '.join(sizes)}]" if sizes else ""
-            logging.info(f"[#{check_count}] {name} : {status_label} {sizes_label}")
+            sizes_label = f"dispo:[{', '.join(sizes)}]" if sizes else ""
+            oos_label = f"oos:[{', '.join(oos)}]" if oos else ""
+            logging.info(f"[#{check_count}] {name} : {status_label} {sizes_label} {oos_label}".strip())
 
             if in_stock and last_state is False:
                 logging.info(f">>> RESTOCK DETECTE : {name} ! Envoi des notifications...")
@@ -402,8 +382,9 @@ def run_debug(config: dict) -> None:
 
         print(result["page_text"])
         print(f"\n{'='*60}")
-        print(f"[Tailles parsees] {result['available_sizes']}")
-        print(f"[In stock]        {result['in_stock']}")
+        print(f"[Dispo]    {result['available_sizes']}")
+        print(f"[OOS]      {result.get('oos_sizes', [])}")
+        print(f"[In stock] {result['in_stock']}")
 
 
 def run_notify_test(config: dict) -> None:
